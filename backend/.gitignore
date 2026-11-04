@@ -1,0 +1,18 @@
+# Python virtual environment
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Environment secrets
+.env
+.env.*
+
+# Local data directories
+uploads/
+chroma_db/
+
+# OS files
+.DS_Store
+Thumbs.db
+
