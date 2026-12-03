@@ -1,14 +1,80 @@
-import fitz  # PyMuPDF
-from typing import List, Dict, Any
+"""PDF extraction via PyMuPDF + Gemini Vision OCR fallback.
+
+Returns pages (text, paragraphs, tables, block bboxes, dimensions) and semantic
+chunks with page/section/bbox/block-type metadata for retrieval + citation.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+import fitz  # PyMuPDF (import pymupdf recommended; fitz kept for compatibility)
+from google import genai
+from google.genai import types
+
+from app.config import GEMINI_API_KEY
+
+OCR_MODELS = [
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+    "gemini-3.8-flash",
+]
+MAX_OCR_PAGES = 100  # was 20; async pipeline removes the upload-time pressure
+
+
+def _ocr_page_with_gemini(page: fitz.Page) -> str:
+    """Fallback OCR via Gemini Vision for scanned or image-only PDF pages."""
+    if not GEMINI_API_KEY:
+        return ""
+
+    max_dim = max(page.rect.width, page.rect.height, 1)
+    scale = min(2.0, 1280.0 / max_dim)
+    if max_dim < 1000:
+        scale = max(scale, 1.25)
+
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+    img_bytes = pix.tobytes("jpeg", jpg_quality=85)
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    prompt = (
+        "Transcribe all visible text from this PDF page accurately. "
+        "Preserve headings, labels, key-value fields, numbers, dates, and tables cleanly in plain text. "
+        "Do not add commentary or invent missing text."
+    )
+
+    for model_name in OCR_MODELS:
+        try:
+            res = client.models.generate_content(
+                model=model_name,
+                contents=[types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), prompt],
+                config=types.GenerateContentConfig(temperature=0.0),
+            )
+            if res.text and res.text.strip():
+                return res.text.strip()
+        except Exception:
+            continue
+    return ""
+
+
+def _table_to_markdown(headers: List[str], rows: List[List[str]]) -> str:
+    if not headers:
+        return ""
+    esc = lambda s: (s or "").replace("|", "\\|").replace("\n", " ")
+    out = ["| " + " | ".join(esc(h) for h in headers) + " |", "| " + " | ".join("---" for _ in headers) + " |"]
+    for r in rows:
+        cells = [(r[c] if c < len(r) else "") for c in range(len(headers))]
+        out.append("| " + " | ".join(esc(x) for x in cells) + " |")
+    return "\n".join(out)
 
 
 def extract_pdf_data(file_path: str, doc_id: str) -> Dict[str, Any]:
-    """
-    Extracts text, structured tables, and prepares semantic chunks with page references.
-    """
+    """Extract text, structured tables, prepare semantic chunks w/ page+bbox refs; OCR fallback."""
     doc = fitz.open(file_path)
-    pages_data = []
-    chunks = []
+    pages_data: List[Dict[str, Any]] = []
+    chunks: List[Dict[str, Any]] = []
+    ocr_pages_used = 0
 
     for page_idx in range(len(doc)):
         page_num = page_idx + 1
@@ -16,42 +82,56 @@ def extract_pdf_data(file_path: str, doc_id: str) -> Dict[str, Any]:
         raw_text = page.get_text("text").strip()
         blocks = page.get_text("blocks")
 
-        cleaned_paragraphs = []
+        cleaned_paragraphs: List[str] = []
+        page_blocks: List[Dict[str, Any]] = []
         for b in blocks:
-            b_text = b[4].strip()
-            if b_text and len(b_text) > 10:  # Ignore trivial headers/footers
+            b_text = str(b[4]).strip() if len(b) > 4 else ""
+            b_type = b[6] if len(b) > 6 else 0
+            bbox = [round(float(v), 1) for v in b[:4]] if len(b) >= 4 else None
+            if b_text:
+                page_blocks.append({
+                    "bbox": bbox,
+                    "text": b_text,
+                    "block_type": "image" if b_type != 0 else "text",
+                })
+            if b_type != 0:  # skip image blocks for text extraction
+                continue
+            if b_text and len(b_text) > 10:
                 cleaned_paragraphs.append(b_text)
 
-        # Infer a title / section header from the first line or block
-        first_line = ""
-        if cleaned_paragraphs:
-            first_line = cleaned_paragraphs[0].split("\n")[0][:100]
-        else:
-            first_line = f"Page {page_num}"
+        # OCR fallback for scanned / image-only pages
+        if len(raw_text) < 20 and ocr_pages_used < MAX_OCR_PAGES:
+            ocr_text = _ocr_page_with_gemini(page)
+            if ocr_text:
+                ocr_pages_used += 1
+                raw_text = ocr_text
+                cleaned_paragraphs = [p.strip() for p in ocr_text.split("\n\n") if p.strip()] or [ocr_text]
 
-        # Structured Table Detection via PyMuPDF
-        table_data = None
+        first_line = cleaned_paragraphs[0].split("\n")[0][:100] if cleaned_paragraphs else f"Page {page_num}"
+
+        # Structured table detection (ALL tables, full rows; markdown preserved)
+        tables: List[Dict[str, Any]] = []
         try:
             tabs = page.find_tables()
             if tabs:
                 for t in tabs:
                     extracted_rows = t.extract()
                     if extracted_rows and len(extracted_rows) > 1:
-                        headers = [
-                            str(cell).strip() if cell is not None else ""
-                            for cell in extracted_rows[0]
-                        ]
-                        rows = [
-                            [str(cell).strip() if cell is not None else "" for cell in r]
-                            for r in extracted_rows[1:]
-                        ]
-                        # Filter out empty rows
-                        filtered_rows = [r for r in rows if any(r)]
-                        if headers and filtered_rows:
-                            table_data = {"headers": headers, "rows": filtered_rows[:10]}
-                            break
+                        headers = [str(c).strip() if c is not None else "" for c in extracted_rows[0]]
+                        rows = [[str(c).strip() if c is not None else "" for c in r] for r in extracted_rows[1:]]
+                        filtered = [r for r in rows if any(r)]
+                        if headers and filtered:
+                            md = _table_to_markdown(headers, filtered)
+                            bbox = None
+                            try:
+                                bbox = [round(float(v), 1) for v in t.bbox]
+                            except Exception:
+                                bbox = None
+                            tables.append({"headers": headers, "rows": filtered, "markdown": md, "bbox": bbox})
         except Exception:
-            table_data = None
+            tables = []
+
+        table_data = tables[0] if tables else None  # back-compat single-table field
 
         pages_data.append({
             "pageNumber": page_num,
@@ -59,57 +139,55 @@ def extract_pdf_data(file_path: str, doc_id: str) -> Dict[str, Any]:
             "text": raw_text,
             "paragraphs": cleaned_paragraphs,
             "tableData": table_data,
+            "tables": tables,
+            "blocks": page_blocks,
             "width": round(page.rect.width, 1),
             "height": round(page.rect.height, 1),
         })
 
-        # Chunking strategy:
-        # Keep chunks between 800 and 1500 characters for optimal ChromaDB similarity search
-        if len(raw_text) <= 2000:
-            if raw_text:
-                chunks.append({
-                    "id": f"{doc_id}_p{page_num}_c0",
-                    "doc_id": doc_id,
-                    "page": page_num,
-                    "section": first_line,
-                    "text": raw_text
-                })
-        else:
-            current_chunk = []
-            current_len = 0
-            sub_idx = 0
+        # ---- Chunking ----
+        def _emit(text: str, sub_idx: int, bbox=None, block_type: str = "text", table: bool = False, section: Optional[str] = None):
+            chunks.append({
+                "id": f"{doc_id}_p{page_num}_c{sub_idx}",
+                "doc_id": doc_id,
+                "page": page_num,
+                "section": section or first_line,
+                "text": text,
+                "bbox": bbox,
+                "block_type": block_type,
+                "table": table,
+                "chunk_index": sub_idx,
+            })
 
-            for para in cleaned_paragraphs:
-                current_chunk.append(para)
-                current_len += len(para)
+        if raw_text:
+            if len(raw_text) <= 2000:
+                _emit(raw_text, 0)
+            else:
+                current_chunk: List[str] = []
+                current_len = 0
+                sub_idx = 0
+                for para in cleaned_paragraphs:
+                    current_chunk.append(para)
+                    current_len += len(para)
+                    if current_len >= 1000:
+                        _emit("\n\n".join(current_chunk), sub_idx)
+                        sub_idx += 1
+                        current_chunk = []
+                        current_len = 0
+                if current_chunk:
+                    _emit("\n\n".join(current_chunk), sub_idx)
 
-                if current_len >= 1000:
-                    chunk_text = "\n\n".join(current_chunk)
-                    chunks.append({
-                        "id": f"{doc_id}_p{page_num}_c{sub_idx}",
-                        "doc_id": doc_id,
-                        "page": page_num,
-                        "section": first_line,
-                        "text": chunk_text
-                    })
-                    sub_idx += 1
-                    current_chunk = []
-                    current_len = 0
-
-            if current_chunk:
-                chunk_text = "\n\n".join(current_chunk)
-                chunks.append({
-                    "id": f"{doc_id}_p{page_num}_c{sub_idx}",
-                    "doc_id": doc_id,
-                    "page": page_num,
-                    "section": first_line,
-                    "text": chunk_text
-                })
+        # Tables as their own embedding chunks (F7) — retrievable + cited.
+        for ti, t in enumerate(tables):
+            if t.get("markdown"):
+                _emit(
+                    f"[Table on page {page_num}]\n" + t["markdown"],
+                    1000 + ti,
+                    bbox=t.get("bbox"),
+                    block_type="table",
+                    table=True,
+                    section=first_line,
+                )
 
     doc.close()
-
-    return {
-        "totalPages": len(pages_data),
-        "pages": pages_data,
-        "chunks": chunks
-    }
+    return {"totalPages": len(pages_data), "pages": pages_data, "chunks": chunks}
