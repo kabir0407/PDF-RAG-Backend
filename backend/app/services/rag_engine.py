@@ -148,7 +148,13 @@ async def stream_rag_answer(
         chunks = all_chunks[:5]
 
     if not chunks:
-        yield _sse({"type": "error", "error": "No readable text was found in this document. If it is a scanned image PDF, please upload a searchable PDF."})
+        still_indexing = any(d.get("status") in ("queued", "indexing") for d in target_docs)
+        msg = (
+            "This document is still being processed and indexed. Please wait a moment and try again."
+            if still_indexing
+            else "No readable text was found in this document. If it is a scanned image PDF, please upload a searchable PDF."
+        )
+        yield _sse({"type": "error", "error": msg})
         yield _sse({"type": "done"})
         return
 

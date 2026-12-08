@@ -8,6 +8,7 @@ usage, reconciliation/GC. Backward-compatible route shapes preserved.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -19,6 +20,7 @@ from typing import Optional
 from fastapi import BackgroundTasks, Depends, FastAPI, Form, HTTPException, Query, Request, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from google.genai import types
 
 from app.auth import CurrentUser, get_current_user, safe_user_dir
 from app.config import (
@@ -31,6 +33,7 @@ from app.config import (
 )
 from app.database import (
     add_feedback,
+    check_quota,
     clear_chat_messages,
     create_job,
     delete_chats_for_document,
@@ -39,7 +42,9 @@ from app.database import (
     get_document,
     get_job,
     get_latest_job_for_doc,
+    get_quota_summary,
     get_usage,
+    increment_monthly_usage,
     init_db,
     list_all_document_ids,
     list_all_saved_files,
@@ -52,6 +57,13 @@ from app.database import (
 )
 from app.services.parser import extract_pdf_data
 from app.services.rag_engine import generate_document_summary, stream_rag_answer
+from app.services.storage import (
+    delete_pdf_object,
+    read_pdf_bytes,
+    read_tts_audio,
+    save_pdf_bytes,
+    save_tts_audio,
+)
 from app.services.tts_engine import synthesize_speech_wav
 from app.services.vector_store import (
     delete_document_index,
@@ -175,6 +187,7 @@ def _validate_pdf(file_path: Path, original_name: str, size_bytes: int) -> None:
             raise HTTPException(status_code=400, detail="PDF has no pages.")
         if n > MAX_PAGES:
             raise HTTPException(status_code=413, detail=f"PDF has {n} pages; max {MAX_PAGES}.")
+        return n
     except HTTPException:
         raise
     except Exception:
@@ -211,7 +224,21 @@ def _process_document(user_id: str, doc_id: str, file_path: Path, safe_filename:
             update_job(job_id, status=status or "indexing", stage=stage, progress=progress)
 
     _set("extracting", 10, "indexing")
-    extracted = extract_pdf_data(str(file_path), doc_id=doc_id)
+    def _on_extract_progress(page_num: int, total_pages: int):
+        pct = 10 + int(45 * (page_num / max(total_pages, 1)))
+        _set(f"extracting ({page_num}/{total_pages})", min(pct, 54), "indexing")
+
+    quota = get_quota_summary(user_id)
+    ocr_cap = quota["remaining"]["ocr_pages"] if quota["enabled"] else None
+    extracted = extract_pdf_data(
+        str(file_path),
+        doc_id=doc_id,
+        on_progress=_on_extract_progress,
+        max_ocr_pages=ocr_cap,
+    )
+    ocr_used = int(extracted.get("ocrPagesUsed") or 0)
+    if ocr_used > 0:
+        increment_monthly_usage(user_id, "ocr_pages", ocr_used)
 
     _set("indexing", 55, "indexing")
     index_chunks(doc_id, extracted["chunks"], user_id=user_id)
@@ -244,11 +271,16 @@ def _process_document(user_id: str, doc_id: str, file_path: Path, safe_filename:
         "pages": pages,
     }
     stored = upsert_document(doc_info, user_id=user_id)
+    increment_monthly_usage(user_id, "pdfs", 1)
     _set("done", 100, "ready")
     return stored
 
 
 async def _read_upload(file: UploadFile, user_id: str, doc_id: str) -> tuple[Path, str, int]:
+    allowed_pdfs, pdf_err, _ = check_quota(user_id, "pdfs", 1)
+    if not allowed_pdfs:
+        raise HTTPException(status_code=429, detail=pdf_err)
+
     safe_filename = Path(file.filename or "document.pdf").name
     saved_file_name = f"{doc_id}_{safe_filename}"
     upload_root = _user_upload_dir(user_id)
@@ -266,7 +298,11 @@ async def _read_upload(file: UploadFile, user_id: str, doc_id: str) -> tuple[Pat
                 raise HTTPException(status_code=413, detail=f"File too large. Max {MAX_UPLOAD_BYTES // (1024*1024)} MB.")
             buffer.write(chunk)
     try:
-        _validate_pdf(file_path, safe_filename, size)
+        page_count = _validate_pdf(file_path, safe_filename, size)
+        allowed_pages, page_err, _ = check_quota(user_id, "max_pages", page_count)
+        if not allowed_pages:
+            raise HTTPException(status_code=413, detail=page_err)
+        save_pdf_bytes(user_id, saved_file_name, file_path.read_bytes())
     except HTTPException:
         file_path.unlink(missing_ok=True)
         raise
@@ -431,10 +467,20 @@ def get_document_pdf(doc_id: str, user: CurrentUser = Depends(get_current_user))
     doc = get_document(doc_id, user_id=user.user_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
-    file_path = _resolve_upload_path(user.user_id, doc.get("savedFileName") or "")
-    if not doc.get("savedFileName") or not file_path.exists():
+    saved_name = doc.get("savedFileName") or ""
+    if not saved_name:
         raise HTTPException(status_code=404, detail="This PDF file is no longer available.")
-    return FileResponse(path=str(file_path), media_type="application/pdf", filename=doc["name"], content_disposition_type="inline")
+    file_path = _resolve_upload_path(user.user_id, saved_name)
+    if file_path.exists():
+        return FileResponse(path=str(file_path), media_type="application/pdf", filename=doc["name"], content_disposition_type="inline")
+    cloud_bytes = read_pdf_bytes(user.user_id, saved_name)
+    if cloud_bytes is None:
+        raise HTTPException(status_code=404, detail="This PDF file is no longer available.")
+    return Response(
+        content=cloud_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{doc["name"]}"'},
+    )
 
 
 @app.get("/api/documents/{doc_id}/page/{page_number}")
@@ -469,10 +515,7 @@ def delete_doc(doc_id: str, user: CurrentUser = Depends(get_current_user)):
     delete_chats_for_document(doc_id, user_id=user.user_id)   # F3: single + multi-doc scopes
     delete_document(doc_id, user_id=user.user_id)
     file_path = _resolve_upload_path(user.user_id, doc.get("savedFileName") or "")
-    try:
-        file_path.unlink(missing_ok=True)
-    except OSError:
-        pass  # Windows file-handle race
+    delete_pdf_object(user.user_id, doc.get("savedFileName") or "", local_path=file_path)
     return {"status": "deleted", "doc_id": doc_id}
 
 
@@ -520,6 +563,15 @@ async def chat_stream(
             selected_ids = [p.strip() for p in doc_ids.split(",") if p.strip()]
     if not selected_ids and doc_id.strip():
         selected_ids = [doc_id.strip()]
+
+    allowed_q, q_err, _ = check_quota(user.user_id, "questions", 1)
+    if not allowed_q:
+        async def _quota_err():
+            yield f"data: {json.dumps({'type': 'error', 'error': q_err})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+        return StreamingResponse(_quota_err(), media_type="text/event-stream")
+
+    increment_monthly_usage(user.user_id, "questions", 1)
 
     target_docs = []
     for target_id in selected_ids:
@@ -605,14 +657,33 @@ def text_to_speech(
     user: CurrentUser = Depends(get_current_user),
 ):
     """Synthesize natural human-like speech (WAV) for an assistant response."""
-    _ = user
+    clean = (text or "").strip()
+    if not clean:
+        raise HTTPException(status_code=400, detail="Empty text.")
+    cache_key = hashlib.sha256(f"{voice}:{clean[:2500]}".encode("utf-8")).hexdigest()[:32]
+    cached = read_tts_audio(cache_key)
+    if cached is not None:
+        return Response(content=cached, media_type="audio/wav")
+
+    allowed_tts, tts_err, _ = check_quota(user.user_id, "tts_plays", 1)
+    if not allowed_tts:
+        raise HTTPException(status_code=429, detail=tts_err)
+
     try:
-        audio_bytes, mime_type = synthesize_speech_wav(text, voice_name=voice)
+        audio_bytes, mime_type = synthesize_speech_wav(clean, voice_name=voice)
+        save_tts_audio(cache_key, audio_bytes)
+        increment_monthly_usage(user.user_id, "tts_plays", 1)
         return Response(content=audio_bytes, media_type=mime_type)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception:
         raise HTTPException(status_code=503, detail="Natural voice service is temporarily busy.")
+
+
+@app.get("/api/quota")
+def get_my_quota(user: CurrentUser = Depends(get_current_user)):
+    """Return current plan and monthly Free-tier usage/remaining limits."""
+    return get_quota_summary(user.user_id)
 
 
 # ---------------------------------------------------------------------------
@@ -691,6 +762,82 @@ def cleanup(user: CurrentUser = Depends(get_current_user)):
             except OSError:
                 pass
     return {"removed": removed, "count": len(removed)}
+
+
+# ---------------------------------------------------------------------------
+# Text-to-speech (natural voice read-aloud) — frontend calls POST /api/tts
+# ---------------------------------------------------------------------------
+
+TTS_MODELS = ["gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"]
+
+def _pcm_to_wav(pcm: bytes, sample_rate: int = 24000, channels: int = 1, sample_width: int = 2) -> bytes:
+    """Wrap raw PCM s16le in a WAV container."""
+    import io
+    import wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(channels)
+        wav.setsampwidth(sample_width)
+        wav.setframerate(sample_rate)
+        wav.writeframes(pcm)
+    return buf.getvalue()
+
+
+@app.post("/api/tts")
+async def text_to_speech(
+    text: str = Form(...),
+    voice: str = Form("Kore"),
+    user: CurrentUser = Depends(get_current_user),
+):
+    """Synthesize speech. Returns audio/wav. 503 if TTS unavailable (frontend falls back to browser TTS)."""
+    if not (text or "").strip():
+        raise HTTPException(status_code=400, detail="Empty text.")
+    from app.services.rag_engine import get_gemini_client
+    try:
+        client = get_gemini_client()
+    except Exception as exc:  # no GEMINI key
+        raise HTTPException(status_code=503, detail="TTS unavailable.") from exc
+
+    snippet = text.strip()[:4000]
+    last_err: Optional[Exception] = None
+    for model_name in TTS_MODELS:
+        try:
+            res = client.models.generate_content(
+                model=model_name,
+                contents=snippet,
+                config=types.GenerateContentConfig(
+                    response_modalities=["AUDIO"],
+                    speech_config=types.SpeechConfig(
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)
+                        )
+                    ),
+                ),
+            )
+            audio_bytes = None
+            mime = "audio/L16;rate=24000"
+            for cand in (res.candidates or []):
+                for part in (cand.content.parts if cand.content else []):
+                    inline = getattr(part, "inline_data", None)
+                    if inline and getattr(inline, "data", None):
+                        audio_bytes = inline.data
+                        mime = getattr(inline, "mime_type", mime) or mime
+                        break
+                if audio_bytes:
+                    break
+            if not audio_bytes:
+                raise RuntimeError("no audio in response")
+            # Gemini TTS returns raw PCM s16le @ 24kHz; wrap as WAV unless already encoded.
+            if "wav" in mime or mime.startswith("audio/wav"):
+                payload = audio_bytes
+            else:
+                payload = _pcm_to_wav(audio_bytes, sample_rate=24000)
+            return Response(content=payload, media_type="audio/wav")
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            continue
+
+    raise HTTPException(status_code=503, detail=f"TTS unavailable. ({last_err})")
 
 
 if __name__ == "__main__":

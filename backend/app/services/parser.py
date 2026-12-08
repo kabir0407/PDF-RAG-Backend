@@ -6,7 +6,8 @@ chunks with page/section/bbox/block-type metadata for retrieval + citation.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Callable, Dict, List, Optional
 
 import fitz  # PyMuPDF (import pymupdf recommended; fitz kept for compatibility)
 from google import genai
@@ -15,29 +16,30 @@ from google.genai import types
 from app.config import GEMINI_API_KEY
 
 OCR_MODELS = [
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
     "gemini-flash-latest",
+    "gemini-3.5-flash",
     "gemini-3.8-flash",
 ]
 MAX_OCR_PAGES = 100  # was 20; async pipeline removes the upload-time pressure
 
 
-def _ocr_page_with_gemini(page: fitz.Page) -> str:
-    """Fallback OCR via Gemini Vision for scanned or image-only PDF pages."""
-    if not GEMINI_API_KEY:
-        return ""
-
+def _render_page_jpeg(page: fitz.Page) -> bytes:
     max_dim = max(page.rect.width, page.rect.height, 1)
     scale = min(2.0, 1280.0 / max_dim)
     if max_dim < 1000:
         scale = max(scale, 1.25)
-
     pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-    img_bytes = pix.tobytes("jpeg", jpg_quality=85)
+    return pix.tobytes("jpeg", jpg_quality=85)
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
+
+def _ocr_image_bytes(img_bytes: bytes, client: Optional[genai.Client] = None) -> str:
+    """Fallback OCR via Gemini Vision for rendered JPEG page bytes."""
+    if not GEMINI_API_KEY:
+        return ""
+
+    active_client = client or genai.Client(api_key=GEMINI_API_KEY)
     prompt = (
         "Transcribe all visible text from this PDF page accurately. "
         "Preserve headings, labels, key-value fields, numbers, dates, and tables cleanly in plain text. "
@@ -46,7 +48,7 @@ def _ocr_page_with_gemini(page: fitz.Page) -> str:
 
     for model_name in OCR_MODELS:
         try:
-            res = client.models.generate_content(
+            res = active_client.models.generate_content(
                 model=model_name,
                 contents=[types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), prompt],
                 config=types.GenerateContentConfig(temperature=0.0),
@@ -56,6 +58,13 @@ def _ocr_page_with_gemini(page: fitz.Page) -> str:
         except Exception:
             continue
     return ""
+
+
+def _ocr_page_with_gemini(page: fitz.Page) -> str:
+    """Fallback OCR via Gemini Vision for scanned or image-only PDF pages."""
+    if not GEMINI_API_KEY:
+        return ""
+    return _ocr_image_bytes(_render_page_jpeg(page))
 
 
 def _table_to_markdown(headers: List[str], rows: List[List[str]]) -> str:
@@ -69,14 +78,24 @@ def _table_to_markdown(headers: List[str], rows: List[List[str]]) -> str:
     return "\n".join(out)
 
 
-def extract_pdf_data(file_path: str, doc_id: str) -> Dict[str, Any]:
+def extract_pdf_data(
+    file_path: str,
+    doc_id: str,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+    max_ocr_pages: Optional[int] = None,
+) -> Dict[str, Any]:
     """Extract text, structured tables, prepare semantic chunks w/ page+bbox refs; OCR fallback."""
     doc = fitz.open(file_path)
+    total_pages = len(doc)
     pages_data: List[Dict[str, Any]] = []
     chunks: List[Dict[str, Any]] = []
-    ocr_pages_used = 0
+    effective_ocr_cap = MAX_OCR_PAGES if max_ocr_pages is None else max(0, min(MAX_OCR_PAGES, max_ocr_pages))
 
-    for page_idx in range(len(doc)):
+    raw_records: List[Dict[str, Any]] = []
+    ocr_jobs: Dict[int, bytes] = {}
+    ocr_queued = 0
+
+    for page_idx in range(total_pages):
         page_num = page_idx + 1
         page = doc[page_idx]
         raw_text = page.get_text("text").strip()
@@ -99,15 +118,10 @@ def extract_pdf_data(file_path: str, doc_id: str) -> Dict[str, Any]:
             if b_text and len(b_text) > 10:
                 cleaned_paragraphs.append(b_text)
 
-        # OCR fallback for scanned / image-only pages
-        if len(raw_text) < 20 and ocr_pages_used < MAX_OCR_PAGES:
-            ocr_text = _ocr_page_with_gemini(page)
-            if ocr_text:
-                ocr_pages_used += 1
-                raw_text = ocr_text
-                cleaned_paragraphs = [p.strip() for p in ocr_text.split("\n\n") if p.strip()] or [ocr_text]
-
-        first_line = cleaned_paragraphs[0].split("\n")[0][:100] if cleaned_paragraphs else f"Page {page_num}"
+        # Queue scanned / image-only pages for parallel Vision OCR
+        if len(raw_text) < 20 and ocr_queued < effective_ocr_cap and GEMINI_API_KEY:
+            ocr_jobs[page_idx] = _render_page_jpeg(page)
+            ocr_queued += 1
 
         # Structured table detection (ALL tables, full rows; markdown preserved)
         tables: List[Dict[str, Any]] = []
@@ -131,6 +145,60 @@ def extract_pdf_data(file_path: str, doc_id: str) -> Dict[str, Any]:
         except Exception:
             tables = []
 
+        raw_records.append({
+            "page_num": page_num,
+            "raw_text": raw_text,
+            "cleaned_paragraphs": cleaned_paragraphs,
+            "page_blocks": page_blocks,
+            "tables": tables,
+            "width": round(page.rect.width, 1),
+            "height": round(page.rect.height, 1),
+        })
+
+    doc.close()
+
+    # Run Gemini Vision OCR concurrently across up to 4 workers (thread-safe on JPEG bytes)
+    completed_pages = total_pages - len(ocr_jobs)
+    if on_progress and completed_pages > 0 and not ocr_jobs:
+        try:
+            on_progress(completed_pages, total_pages)
+        except Exception:
+            pass
+
+    if ocr_jobs:
+        shared_client = genai.Client(api_key=GEMINI_API_KEY)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = {
+                pool.submit(_ocr_image_bytes, img_bytes, shared_client): idx
+                for idx, img_bytes in ocr_jobs.items()
+            }
+            for fut in as_completed(futures):
+                idx = futures[fut]
+                try:
+                    ocr_text = fut.result()
+                except Exception:
+                    ocr_text = ""
+                if ocr_text:
+                    rec = raw_records[idx]
+                    rec["raw_text"] = ocr_text
+                    rec["cleaned_paragraphs"] = [
+                        p.strip() for p in ocr_text.split("\n\n") if p.strip()
+                    ] or [ocr_text]
+                completed_pages += 1
+                if on_progress:
+                    try:
+                        on_progress(completed_pages, total_pages)
+                    except Exception:
+                        pass
+
+    for rec in raw_records:
+        page_num = rec["page_num"]
+        raw_text = rec["raw_text"]
+        cleaned_paragraphs = rec["cleaned_paragraphs"]
+        page_blocks = rec["page_blocks"]
+        tables = rec["tables"]
+
+        first_line = cleaned_paragraphs[0].split("\n")[0][:100] if cleaned_paragraphs else f"Page {page_num}"
         table_data = tables[0] if tables else None  # back-compat single-table field
 
         pages_data.append({
@@ -141,8 +209,8 @@ def extract_pdf_data(file_path: str, doc_id: str) -> Dict[str, Any]:
             "tableData": table_data,
             "tables": tables,
             "blocks": page_blocks,
-            "width": round(page.rect.width, 1),
-            "height": round(page.rect.height, 1),
+            "width": rec["width"],
+            "height": rec["height"],
         })
 
         # ---- Chunking ----
@@ -189,5 +257,4 @@ def extract_pdf_data(file_path: str, doc_id: str) -> Dict[str, Any]:
                     section=first_line,
                 )
 
-    doc.close()
-    return {"totalPages": len(pages_data), "pages": pages_data, "chunks": chunks}
+    return {"totalPages": len(pages_data), "pages": pages_data, "chunks": chunks, "ocrPagesUsed": len(ocr_jobs)}

@@ -42,6 +42,28 @@ MAX_PAGES = int(os.getenv("MAX_PAGES", "2000"))
 # ---------------------------------------------------------------------------
 ORPHAN_CLEANUP_HOURS = int(os.getenv("ORPHAN_CLEANUP_HOURS", "48"))
 
+# ---------------------------------------------------------------------------
+# Cloud Persistence (optional; falls back to local SQLite / disk / ChromaDB)
+# ---------------------------------------------------------------------------
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+SUPABASE_BUCKET = os.getenv("SUPABASE_BUCKET", "pdfs").strip() or "pdfs"
+
+QDRANT_URL = os.getenv("QDRANT_URL", "").strip()
+QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "").strip()
+QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "pdf_chunks").strip() or "pdf_chunks"
+
+# ---------------------------------------------------------------------------
+# Monthly Free-Tier Quota Guardrails
+# ---------------------------------------------------------------------------
+ENABLE_QUOTAS = os.getenv("ENABLE_QUOTAS", "true").lower() == "true"
+FREE_PDFS_PER_MONTH = int(os.getenv("FREE_PDFS_PER_MONTH", "2"))
+FREE_MAX_PAGES_PER_PDF = int(os.getenv("FREE_MAX_PAGES_PER_PDF", "40"))
+FREE_QUESTIONS_PER_MONTH = int(os.getenv("FREE_QUESTIONS_PER_MONTH", "25"))
+FREE_OCR_PAGES_PER_MONTH = int(os.getenv("FREE_OCR_PAGES_PER_MONTH", "10"))
+FREE_TTS_PLAYS_PER_MONTH = int(os.getenv("FREE_TTS_PLAYS_PER_MONTH", "3"))
+
 # Ensure directories exist
 Path(UPLOAD_DIR).mkdir(parents=True, exist_ok=True)
 Path(CHROMA_DIR).mkdir(parents=True, exist_ok=True)

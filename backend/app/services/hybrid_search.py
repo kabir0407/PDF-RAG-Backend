@@ -9,7 +9,7 @@ import math
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.services.vector_store import _get_collection, search_similar_chunks
+from app.services.vector_store import get_all_chunks, search_similar_chunks
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -53,15 +53,10 @@ def build_idf(corpus_tokens: List[List[str]]) -> Dict[str, float]:
 def keyword_search(doc_id: str, query: str, top_k: int, user_id: Optional[str], where: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """BM25 keyword search over the full collection."""
     try:
-        collection = _get_collection(doc_id, user_id)
-        if collection.count() == 0:
-            return []
-        data = collection.get(include=["documents", "metadatas"])
+        docs, metas = get_all_chunks(doc_id, user_id)
     except Exception:
         return []
 
-    docs = data.get("documents") or []
-    metas = data.get("metadatas") or []
     if not docs:
         return []
 
